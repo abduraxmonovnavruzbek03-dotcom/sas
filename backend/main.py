@@ -8,77 +8,85 @@ from typing import Iterator
 from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
-import psycopg
-from psycopg.rows import dict_row
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection, URL
+
+
+DATABASE_URL = URL.create(
+    drivername="postgresql+psycopg",
+    username=os.environ["DB_USER"],
+    password=os.environ["DB_PASSWORD"],
+    host=os.environ.get("DB_HOST", "localhost"),
+    port=int(os.environ.get("DB_PORT", "5432")),
+    database=os.environ["DB_NAME"],
+)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"connect_timeout": 5},
+    pool_pre_ping=True,
+)
 
 
 @contextmanager
-def database() -> Iterator[psycopg.Connection]:
-    connection = psycopg.connect(
-        host=os.environ.get("DB_HOST", "localhost"),
-        port=os.environ.get("DB_PORT", "5432"),
-        dbname=os.environ["DB_NAME"],
-        user=os.environ["DB_USER"],
-        password=os.environ["DB_PASSWORD"],
-        connect_timeout=5,
-        row_factory=dict_row,
-    )
-    try:
+def database() -> Iterator[Connection]:
+    with engine.begin() as connection:
         yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
 
 
 def initialize_database() -> None:
     with database() as connection:
-        connection.execute("SELECT pg_advisory_xact_lock(1112292932)")
+        connection.execute(text("SELECT pg_advisory_xact_lock(1112292932)"))
         connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS rooms (
-                id TEXT PRIMARY KEY,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS rooms (
+                    id TEXT PRIMARY KEY,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
             )
-            """
         )
         connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS questions (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-                position SMALLINT NOT NULL CHECK (position BETWEEN 0 AND 2),
-                text TEXT NOT NULL,
-                UNIQUE (room_id, position)
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS questions (
+                    id BIGSERIAL PRIMARY KEY,
+                    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    position SMALLINT NOT NULL CHECK (position BETWEEN 0 AND 2),
+                    text TEXT NOT NULL,
+                    UNIQUE (room_id, position)
+                )
+                """
             )
-            """
         )
         connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS participants (
-                id BIGSERIAL PRIMARY KEY,
-                room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
-                token_hash TEXT NOT NULL UNIQUE,
-                ready BOOLEAN NOT NULL DEFAULT FALSE,
-                joined_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS participants (
+                    id BIGSERIAL PRIMARY KEY,
+                    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    ready BOOLEAN NOT NULL DEFAULT FALSE,
+                    joined_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
             )
-            """
         )
         connection.execute(
-            "CREATE INDEX IF NOT EXISTS participants_room_id ON participants(room_id)"
+            text("CREATE INDEX IF NOT EXISTS participants_room_id ON participants(room_id)")
         )
         connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS answers (
-                participant_id BIGINT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
-                question_id BIGINT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-                text TEXT NOT NULL,
-                PRIMARY KEY (participant_id, question_id)
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS answers (
+                    participant_id BIGINT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+                    question_id BIGINT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (participant_id, question_id)
+                )
+                """
             )
-            """
         )
 
 
@@ -146,7 +154,7 @@ class AnswersRequest(BaseModel):
 
 
 def participant_for(
-    connection: psycopg.Connection,
+    connection: Connection,
     room_id: str,
     token: str | None,
     *,
@@ -155,24 +163,35 @@ def participant_for(
     if not token:
         raise HTTPException(status_code=401, detail="Ishtirokchi tokeni kerak.")
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    query = "SELECT * FROM participants WHERE room_id = %s AND token_hash = %s"
+    query = "SELECT * FROM participants WHERE room_id = :room_id AND token_hash = :token_hash"
     if lock:
         query += " FOR UPDATE"
-    participant = connection.execute(query, (room_id, token_hash)).fetchone()
+    participant = (
+        connection.execute(
+            text(query),
+            {"room_id": room_id, "token_hash": token_hash},
+        )
+        .mappings()
+        .first()
+    )
     if participant is None:
         raise HTTPException(status_code=401, detail="Ishtirokchi tokeni noto‘g‘ri.")
     return participant
 
 
-def require_room(connection: psycopg.Connection, room_id: str) -> None:
-    if connection.execute("SELECT 1 FROM rooms WHERE id = %s", (room_id,)).fetchone() is None:
+def require_room(connection: Connection, room_id: str) -> None:
+    room = connection.execute(
+        text("SELECT 1 FROM rooms WHERE id = :room_id"),
+        {"room_id": room_id},
+    ).first()
+    if room is None:
         raise HTTPException(status_code=404, detail="Xona topilmadi.")
 
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
     with database() as connection:
-        connection.execute("SELECT 1")
+        connection.execute(text("SELECT 1"))
     return {"status": "ok"}
 
 
@@ -180,10 +199,21 @@ def health() -> dict[str, str]:
 def create_room(request: CreateRoomRequest) -> dict[str, str]:
     room_id = uuid.uuid4().hex
     with database() as connection:
-        connection.execute("INSERT INTO rooms (id) VALUES (%s)", (room_id,))
-        connection.executemany(
-            "INSERT INTO questions (room_id, position, text) VALUES (%s, %s, %s)",
-            [(room_id, position, question) for position, question in enumerate(request.questions)],
+        connection.execute(
+            text("INSERT INTO rooms (id) VALUES (:room_id)"),
+            {"room_id": room_id},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO questions (room_id, position, text)
+                VALUES (:room_id, :position, :text)
+                """
+            ),
+            [
+                {"room_id": room_id, "position": position, "text": question}
+                for position, question in enumerate(request.questions)
+            ],
         )
     return {"room_id": room_id}
 
@@ -194,20 +224,25 @@ def join_room(room_id: str, request: JoinRoomRequest) -> dict[str, str]:
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with database() as connection:
         room = connection.execute(
-            "SELECT id FROM rooms WHERE id = %s FOR UPDATE",
-            (room_id,),
-        ).fetchone()
+            text("SELECT id FROM rooms WHERE id = :room_id FOR UPDATE"),
+            {"room_id": room_id},
+        ).mappings().first()
         if room is None:
             raise HTTPException(status_code=404, detail="Xona topilmadi.")
         participant_count = connection.execute(
-            "SELECT COUNT(*) AS count FROM participants WHERE room_id = %s",
-            (room_id,),
-        ).fetchone()["count"]
+            text("SELECT COUNT(*) AS count FROM participants WHERE room_id = :room_id"),
+            {"room_id": room_id},
+        ).mappings().one()["count"]
         if participant_count >= 2:
             raise HTTPException(status_code=409, detail="Xona to‘la.")
         connection.execute(
-            "INSERT INTO participants (room_id, name, token_hash) VALUES (%s, %s, %s)",
-            (room_id, request.name, token_hash),
+            text(
+                """
+                INSERT INTO participants (room_id, name, token_hash)
+                VALUES (:room_id, :name, :token_hash)
+                """
+            ),
+            {"room_id": room_id, "name": request.name, "token_hash": token_hash},
         )
     return {"participant_token": token}
 
@@ -222,23 +257,35 @@ def room_status(
     with database() as connection:
         require_room(connection, room_id)
         participant = participant_for(connection, room_id, participant_token)
-        questions = connection.execute(
-            "SELECT id, text FROM questions WHERE room_id = %s ORDER BY position",
-            (room_id,),
-        ).fetchall()
-        participants = connection.execute(
-            "SELECT id, name, ready FROM participants WHERE room_id = %s ORDER BY id",
-            (room_id,),
-        ).fetchall()
-        own_answers = connection.execute(
-            """
-            SELECT question_id, text FROM answers
-            WHERE participant_id = %s
-            """,
-            (participant["id"],),
-        ).fetchall()
+        questions = (
+            connection.execute(
+                text("SELECT id, text FROM questions WHERE room_id = :room_id ORDER BY position"),
+                {"room_id": room_id},
+            )
+            .mappings()
+            .all()
+        )
+        participants = (
+            connection.execute(
+                text(
+                    "SELECT id, name, ready FROM participants "
+                    "WHERE room_id = :room_id ORDER BY id"
+                ),
+                {"room_id": room_id},
+            )
+            .mappings()
+            .all()
+        )
+        own_answers = (
+            connection.execute(
+                text("SELECT question_id, text FROM answers WHERE participant_id = :participant_id"),
+                {"participant_id": participant["id"]},
+            )
+            .mappings()
+            .all()
+        )
         both_ready = len(participants) == 2 and all(row["ready"] for row in participants)
-        response = {
+        status = {
             "questions": [{"id": row["id"], "text": row["text"]} for row in questions],
             "participant_name": participant["name"],
             "participant_count": len(participants),
@@ -252,18 +299,24 @@ def room_status(
             "results": None,
         }
         if both_ready:
-            all_answers = connection.execute(
-                """
-                SELECT p.id AS participant_id, p.name, q.id AS question_id,
-                       q.position, q.text AS question, a.text AS answer
-                FROM participants p
-                JOIN answers a ON a.participant_id = p.id
-                JOIN questions q ON q.id = a.question_id
-                WHERE p.room_id = %s
-                ORDER BY p.id, q.position
-                """,
-                (room_id,),
-            ).fetchall()
+            all_answers = (
+                connection.execute(
+                    text(
+                        """
+                        SELECT p.id AS participant_id, p.name, q.position,
+                               q.text AS question, a.text AS answer
+                        FROM participants p
+                        JOIN answers a ON a.participant_id = p.id
+                        JOIN questions q ON q.id = a.question_id
+                        WHERE p.room_id = :room_id
+                        ORDER BY p.id, q.position
+                        """
+                    ),
+                    {"room_id": room_id},
+                )
+                .mappings()
+                .all()
+            )
             grouped: dict[int, dict] = {}
             for row in all_answers:
                 participant_result = grouped.setdefault(
@@ -277,8 +330,8 @@ def room_status(
                         "position": row["position"],
                     }
                 )
-            response["results"] = list(grouped.values())
-        return response
+            status["results"] = list(grouped.values())
+        return status
 
 
 @app.put("/api/rooms/{room_id}/answers")
@@ -294,20 +347,30 @@ def save_answers(
         )
         if participant["ready"]:
             raise HTTPException(status_code=409, detail="Javoblar tasdiqlangandan keyin o‘zgarmaydi.")
-        questions = connection.execute(
-            "SELECT id FROM questions WHERE room_id = %s ORDER BY position",
-            (room_id,),
-        ).fetchall()
+        questions = (
+            connection.execute(
+                text("SELECT id FROM questions WHERE room_id = :room_id ORDER BY position"),
+                {"room_id": room_id},
+            )
+            .mappings()
+            .all()
+        )
         if len(questions) != 3:
             raise HTTPException(status_code=500, detail="Xona savollari noto‘g‘ri saqlangan.")
         for question, answer in zip(questions, request.answers):
             connection.execute(
-                """
-                INSERT INTO answers (participant_id, question_id, text)
-                VALUES (%s, %s, %s)
-                ON CONFLICT(participant_id, question_id) DO UPDATE SET text = EXCLUDED.text
-                """,
-                (participant["id"], question["id"], answer),
+                text(
+                    """
+                    INSERT INTO answers (participant_id, question_id, text)
+                    VALUES (:participant_id, :question_id, :text)
+                    ON CONFLICT(participant_id, question_id) DO UPDATE SET text = EXCLUDED.text
+                    """
+                ),
+                {
+                    "participant_id": participant["id"],
+                    "question_id": question["id"],
+                    "text": answer,
+                },
             )
     return {"message": "Javoblar saqlandi."}
 
@@ -325,13 +388,13 @@ def confirm_ready(
         if participant["ready"]:
             return {"message": "Siz allaqachon tayyorsiz."}
         answer_count = connection.execute(
-            "SELECT COUNT(*) AS count FROM answers WHERE participant_id = %s",
-            (participant["id"],),
-        ).fetchone()["count"]
+            text("SELECT COUNT(*) AS count FROM answers WHERE participant_id = :participant_id"),
+            {"participant_id": participant["id"]},
+        ).mappings().one()["count"]
         if answer_count != 3:
             raise HTTPException(status_code=400, detail="Avval uchala javobni saqlang.")
         connection.execute(
-            "UPDATE participants SET ready = TRUE WHERE id = %s",
-            (participant["id"],),
+            text("UPDATE participants SET ready = TRUE WHERE id = :participant_id"),
+            {"participant_id": participant["id"]},
         )
     return {"message": "Tayyor."}
